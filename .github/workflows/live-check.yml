@@ -16,6 +16,7 @@ on:
 jobs:
   live:
     runs-on: ubuntu-latest
+    timeout-minutes: 25
     steps:
       - uses: actions/checkout@v7
 
@@ -25,4 +26,4 @@ jobs:
           go-version-file: go.mod
 
       - name: Integration tests (live service)
-        run: go test -tags=integration -run TestLive -v ./...
+        run: go test -tags=integration -run TestLive -v -timeout 20m ./...

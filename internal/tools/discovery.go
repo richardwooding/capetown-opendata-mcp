@@ -24,6 +24,7 @@ type ServiceInfoResult struct {
 	Layers      []cct.ServiceLayer       `json:"layers" jsonschema:"layers and tables, each with its service and id"`
 	Unavailable []cct.UnavailableService `json:"unavailable,omitempty" jsonschema:"services that could not be listed right now"`
 	Note        string                   `json:"note,omitempty" jsonschema:"set when trimmed; narrow with name_contains"`
+	Failover    string                   `json:"failover,omitempty" jsonschema:"set when the primary City server is down and the listing comes from the fallback server"`
 }
 
 func (t *Tools) serviceInfo(ctx context.Context, _ *mcp.CallToolRequest, in ServiceInfoInput) (*mcp.CallToolResult, ServiceInfoResult, error) {
@@ -32,6 +33,7 @@ func (t *Tools) serviceInfo(ctx context.Context, _ *mcp.CallToolRequest, in Serv
 	out := ServiceInfoResult{
 		Layers:      make([]cct.ServiceLayer, 0, len(agg.Layers)),
 		Unavailable: agg.Unavailable,
+		Failover:    t.client.FailoverNote(),
 	}
 	for _, l := range agg.Layers {
 		if needle == "" || strings.Contains(strings.ToLower(l.Name), needle) {

@@ -65,7 +65,11 @@ an offset. A cursor reused with different filters is rejected rather than silent
 > (`ODP_SPLIT_1` … `ODP_SPLIT_13`); a layer is addressed by both a `service` and a `layer_id`.
 > The City serves them from two ArcGIS servers. The default is `esapqa.capetown.gov.za`, which the
 > City's open data hub links to and which carries `ODP_SPLIT_9` and `ODP_SPLIT_13`; switch with
-> `--server citymaps` (record counts differ between the two on some layers).
+> `--server citymaps` (record counts differ between the two on some layers). When esapqa is
+> unavailable (HTTP 5xx, connection failure or timeout), each split fails over to citymaps
+> automatically, and for five minutes after that calls go straight to citymaps. citymaps does not
+> publish `ODP_SPLIT_7` (load shedding), `ODP_SPLIT_9` or `ODP_SPLIT_13` as feature services, so
+> those stay unavailable until esapqa is back. `service_info` says when a failover is active.
 > `service_info` aggregates all of them into one catalogue (each entry tagged with its host
 > service), and reports any split that is temporarily unavailable. Use it to discover the
 > `service` + `layer_id` to pass to `layer_info`, `field_values`, and `query_layer`. Published IDs
@@ -154,7 +158,7 @@ All flags can also be set via environment variables (prefix `CAPETOWN_MCP_`):
 | `--cache-ttl` | `CAPETOWN_MCP_CACHE_TTL` | `5m` | Response cache TTL (`0` disables caching). |
 | `--arcgis-token` | `CAPETOWN_MCP_ARCGIS_TOKEN` | _(none)_ | Optional ArcGIS token for authenticated services. |
 | `--max-response-tokens` | `CAPETOWN_MCP_MAX_RESPONSE_TOKENS` | `8000` | Approximate token budget for one tool response. Raise it for clients that accept larger tool results. |
-| `--server` | `CAPETOWN_MCP_SERVER` | `esapqa` | City server for the `ODP_SPLIT_*` services: `esapqa`, `citymaps`, or an `https://…/rest/services/<folder>` URL. |
+| `--server` | `CAPETOWN_MCP_SERVER` | `esapqa` | City server for the `ODP_SPLIT_*` services: `esapqa`, `citymaps`, or an `https://…/rest/services/<folder>` URL. With `esapqa`, splits fail over to `citymaps` automatically when esapqa is down. |
 
 ## Development
 

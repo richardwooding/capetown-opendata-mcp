@@ -15,6 +15,7 @@ package tools
 import (
 	"context"
 	"encoding/json"
+	"net/http"
 	"strings"
 	"testing"
 	"time"
@@ -26,9 +27,43 @@ import (
 
 func liveTools(t *testing.T) *Tools {
 	t.Helper()
-	c := cct.New(cct.Options{Timeout: 90 * time.Second, MaxRetries: 3, CacheTTL: 5 * time.Minute})
+	// Short timeout, one retry: a down server should fail over (or fail) fast,
+	// not run the package past go test's timeout.
+	c := cct.New(cct.Options{Timeout: 30 * time.Second, MaxRetries: 1, CacheTTL: 5 * time.Minute})
 	t.Cleanup(c.Close)
 	return New(c)
+}
+
+// TestLiveServerReachability runs first and says plainly which City server is
+// down, so a red drift check explains itself before the per-tool failures.
+// The primary (esapqa) being down is an error: the tools then run on the
+// citymaps fallback, which lacks some splits.
+func TestLiveServerReachability(t *testing.T) {
+	hc := &http.Client{Timeout: 30 * time.Second}
+	for _, s := range []struct {
+		name, folder string
+		primary      bool
+	}{{"esapqa", capetown.FolderESAPQA, true}, {"citymaps", capetown.FolderCityMaps, false}} {
+		resp, err := hc.Get(s.folder + "?f=json")
+		status := ""
+		switch {
+		case err != nil:
+			status = err.Error()
+		case resp.StatusCode != http.StatusOK:
+			status = resp.Status
+		}
+		if resp != nil {
+			resp.Body.Close()
+		}
+		switch {
+		case status == "":
+			t.Logf("%s is up", s.name)
+		case s.primary:
+			t.Errorf("%s (the primary City server) is down: %s; tools are failing over to citymaps", s.name, status)
+		default:
+			t.Errorf("%s (the fallback City server) is down: %s", s.name, status)
+		}
+	}
 }
 
 // TestLiveServiceInfoAggregates checks the aggregated catalogue is populated

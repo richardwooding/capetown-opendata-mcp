@@ -6,6 +6,7 @@ package tools
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"math"
 	"slices"
@@ -387,6 +388,10 @@ func roundCoords(v any) any {
 func annotateErr(err error, service string, layerID int) error {
 	if err == nil {
 		return nil
+	}
+	var fe *cct.FailoverError
+	if errors.As(err, &fe) {
+		return fmt.Errorf("%s — both City servers failed for this split; run service_info to see which services are live", fe.Error())
 	}
 	s := err.Error()
 	switch {

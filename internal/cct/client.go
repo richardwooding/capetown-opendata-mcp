@@ -15,6 +15,7 @@ import (
 	"errors"
 	"net"
 	"net/http"
+	"net/url"
 	"slices"
 	"strings"
 	"sync"
@@ -29,6 +30,10 @@ import (
 const (
 	defaultMaxRetries   = 2
 	defaultRetryBackoff = 300 * time.Millisecond
+	// breakerCooldown is how long the primary server is skipped after it
+	// fails with an outage-class error, so an outage costs one retry ladder
+	// rather than one per call.
+	breakerCooldown = 5 * time.Minute
 )
 
 // Options configures a Client.
@@ -59,6 +64,12 @@ type Options struct {
 	// ServerFolder is the ArcGIS REST folder hosting the ODP_SPLIT services;
 	// empty means capetown.BaseFolder. See ResolveServer.
 	ServerFolder string
+	// FallbackFolder is a second ArcGIS REST folder that serves the same
+	// ODP_SPLIT services, tried when ServerFolder is unavailable (HTTP 5xx,
+	// connection failure, timeout). Empty means citymaps when ServerFolder is
+	// esapqa, and no fallback otherwise. It is never used for the ArcGIS
+	// Online datasets or when BaseURL is set.
+	FallbackFolder string
 }
 
 // Client wraps per-service *arcgis.Client instances behind a shared TTL cache.
@@ -66,6 +77,17 @@ type Client struct {
 	newArc  func(service string) *arcgis.Client
 	mu      sync.Mutex
 	clients map[string]*arcgis.Client
+
+	// newFallback builds the client for a service on the fallback folder; nil
+	// when there is no fallback.
+	newFallback func(service string) *arcgis.Client
+	fallbacks   map[string]*arcgis.Client
+	// primaryHost and fallbackHost name the two servers in messages.
+	primaryHost, fallbackHost string
+	// primaryDownUntil is set when the primary server last failed with an
+	// outage-class error; until then calls go straight to the fallback.
+	primaryDownUntil time.Time
+	now              func() time.Time
 	// items holds the hub item behind each ArcGIS Online service once its URL
 	// has been resolved; absent when the portal lookup failed.
 	items map[string]*arcgis.Item
@@ -111,6 +133,8 @@ func New(opts Options) *Client {
 	}
 	c := &Client{
 		clients:    make(map[string]*arcgis.Client),
+		fallbacks:  make(map[string]*arcgis.Client),
+		now:        time.Now,
 		items:      make(map[string]*arcgis.Item),
 		cache:      cache.New(opts.CacheTTL, opts.CacheCapacity),
 		maxRetries: retries,
@@ -130,7 +154,38 @@ func New(opts Options) *Client {
 		}
 		return arcgis.NewClient(base, aopts...)
 	}
+	if fb := fallbackFolder(opts, folder); fb != "" {
+		c.primaryHost, c.fallbackHost = hostOf(folder), hostOf(fb)
+		c.newFallback = func(service string) *arcgis.Client {
+			return arcgis.NewClient(capetown.ServiceURLIn(fb, service), aopts...)
+		}
+	}
 	return c
+}
+
+// fallbackFolder picks the folder to fail over to: the configured one, or
+// citymaps behind the default esapqa. A BaseURL override (tests pointing every
+// service at one server) disables failover.
+func fallbackFolder(opts Options, primary string) string {
+	if opts.BaseURL != "" {
+		return ""
+	}
+	fb := strings.TrimRight(opts.FallbackFolder, "/")
+	if fb == "" && primary == capetown.FolderESAPQA {
+		fb = capetown.FolderCityMaps
+	}
+	if fb == primary {
+		return ""
+	}
+	return fb
+}
+
+// hostOf returns the host of a folder URL, or the URL itself if unparsable.
+func hostOf(folder string) string {
+	if u, err := url.Parse(folder); err == nil && u.Host != "" {
+		return u.Host
+	}
+	return folder
 }
 
 // hubResolver looks up an ArcGIS Online dataset's hub item from its item ID,
@@ -212,6 +267,126 @@ func (c *Client) retry(ctx context.Context, fn func() error) error {
 		}
 		delay *= 2
 	}
+}
+
+// fallback returns the fallback client for service, or nil when the service
+// has none (no fallback folder, or an ArcGIS Online dataset).
+func (c *Client) fallback(service string) *arcgis.Client {
+	if c.newFallback == nil || service == "" {
+		return nil
+	}
+	if _, hub := capetown.HubItemID(service); hub {
+		return nil
+	}
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if cl, ok := c.fallbacks[service]; ok {
+		return cl
+	}
+	cl := c.newFallback(service)
+	c.fallbacks[service] = cl
+	return cl
+}
+
+// primaryDown reports whether the circuit breaker is skipping the primary.
+func (c *Client) primaryDown() bool {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	return c.now().Before(c.primaryDownUntil)
+}
+
+func (c *Client) markPrimaryDown() {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	c.primaryDownUntil = c.now().Add(breakerCooldown)
+}
+
+// call runs fn against service's client with retries, failing over to the
+// fallback server when the primary is unavailable. While the breaker is open
+// (the primary failed recently) the primary is skipped altogether, so an
+// outage does not cost a full retry ladder on every call.
+func (c *Client) call(ctx context.Context, service string, fn func(*arcgis.Client) error) error {
+	fb := c.fallback(service)
+	if fb == nil {
+		return c.retry(ctx, func() error { return fn(c.arc(service)) })
+	}
+	if c.primaryDown() {
+		err := c.retry(ctx, func() error { return fn(fb) })
+		if err == nil || rejected(err) {
+			return err
+		}
+		return &FailoverError{Service: service, Primary: c.primaryHost, Fallback: c.fallbackHost, FallbackErr: err}
+	}
+	err := c.retry(ctx, func() error { return fn(c.arc(service)) })
+	if err == nil || ctx.Err() != nil || !unavailable(err) {
+		return err
+	}
+	c.markPrimaryDown()
+	ferr := c.retry(ctx, func() error { return fn(fb) })
+	if ferr == nil || rejected(ferr) {
+		return ferr
+	}
+	return &FailoverError{Service: service, Primary: c.primaryHost, Fallback: c.fallbackHost, PrimaryErr: err, FallbackErr: ferr}
+}
+
+// FailoverNote describes an active failover for the service_info listing, or
+// "" when the primary server is answering.
+func (c *Client) FailoverNote() string {
+	if c.newFallback == nil || !c.primaryDown() {
+		return ""
+	}
+	return c.primaryHost + " is unavailable, so the ODP_SPLIT services are being served from " + c.fallbackHost +
+		"; splits it does not publish as feature services are listed as unavailable"
+}
+
+// FailoverError reports a split service that failed on the primary server and
+// then on the fallback. PrimaryErr is nil when the primary was skipped because
+// it failed recently.
+type FailoverError struct {
+	Service           string
+	Primary, Fallback string
+	PrimaryErr        error
+	FallbackErr       error
+}
+
+func (e *FailoverError) Error() string {
+	p := "recently failed with a server error"
+	if e.PrimaryErr != nil {
+		p = cleanErrMsg(e.PrimaryErr)
+	}
+	return e.Service + " is unavailable on " + e.Primary + " (" + p + ") and on the fallback " +
+		e.Fallback + " (" + cleanErrMsg(e.FallbackErr) + ")"
+}
+
+// Unwrap exposes the primary error (or the fallback error when the primary
+// was skipped) to errors.Is/As.
+func (e *FailoverError) Unwrap() error {
+	if e.PrimaryErr != nil {
+		return e.PrimaryErr
+	}
+	return e.FallbackErr
+}
+
+// rejected reports whether err is the server refusing the request itself (a
+// bad field or where clause), which is the caller's answer whichever server
+// gave it.
+func rejected(err error) bool {
+	s := err.Error()
+	return strings.Contains(s, "arcgis error 400") || strings.Contains(s, "HTTP 400")
+}
+
+// unavailable reports whether err means the server is down or unreachable, as
+// opposed to rejecting the request: the cases worth failing over for.
+func unavailable(err error) bool {
+	if transient(err) {
+		return true
+	}
+	var ne net.Error
+	if errors.As(err, &ne) {
+		return true
+	}
+	s := err.Error()
+	return strings.Contains(s, "connection refused") || strings.Contains(s, "no such host")
 }
 
 // transient reports whether err is worth retrying: a network timeout or an
@@ -335,7 +510,7 @@ func containsField(fields []string, name string) bool {
 func (c *Client) Count(ctx context.Context, service string, p arcgis.QueryParams) (int, error) {
 	return cache.Fetch(c.cache, cacheKey(service, "count", p), func() (int, error) {
 		var n int
-		err := c.retry(ctx, func() error { var e error; n, e = c.arc(service).QueryCount(ctx, p); return e })
+		err := c.call(ctx, service, func(a *arcgis.Client) error { var e error; n, e = a.QueryCount(ctx, p); return e })
 		return n, err
 	})
 }
@@ -344,7 +519,7 @@ func (c *Client) Count(ctx context.Context, service string, p arcgis.QueryParams
 func (c *Client) ServiceInfo(ctx context.Context, service string) (*arcgis.ServiceInfo, error) {
 	return cache.Fetch(c.cache, "service-info:"+service, func() (*arcgis.ServiceInfo, error) {
 		var info *arcgis.ServiceInfo
-		err := c.retry(ctx, func() error { var e error; info, e = c.arc(service).ServiceInfo(ctx); return e })
+		err := c.call(ctx, service, func(a *arcgis.Client) error { var e error; info, e = a.ServiceInfo(ctx); return e })
 		return info, err
 	})
 }
@@ -353,7 +528,7 @@ func (c *Client) ServiceInfo(ctx context.Context, service string) (*arcgis.Servi
 func (c *Client) LayerInfo(ctx context.Context, service string, layerID int) (*arcgis.LayerInfo, error) {
 	return cache.Fetch(c.cache, cacheKey(service, "layer-info", arcgis.QueryParams{LayerID: layerID}), func() (*arcgis.LayerInfo, error) {
 		var info *arcgis.LayerInfo
-		err := c.retry(ctx, func() error { var e error; info, e = c.arc(service).LayerInfo(ctx, layerID); return e })
+		err := c.call(ctx, service, func(a *arcgis.Client) error { var e error; info, e = a.LayerInfo(ctx, layerID); return e })
 		return info, err
 	})
 }
@@ -464,7 +639,14 @@ func (c *Client) OIDField(ctx context.Context, service string, layerID int) stri
 // cleanErrMsg collapses a raw upstream error (which may embed a large HTML body
 // on a hard 5xx) to a short, human-readable summary.
 func cleanErrMsg(err error) string {
+	var fe *FailoverError
+	if errors.As(err, &fe) {
+		return fe.Error()
+	}
 	s := err.Error()
+	if strings.Contains(s, "extension 'featureserver' not found") {
+		return "not published there as a feature service"
+	}
 	if strings.Contains(s, "HTTP 5") || strings.Contains(s, "error 500") {
 		return "upstream server error (HTTP 5xx); the service may be stopped or mid-restructure"
 	}
@@ -481,7 +663,7 @@ func cleanErrMsg(err error) string {
 func (c *Client) queryPage(ctx context.Context, service string, p arcgis.QueryParams) (*arcgis.FeatureSet, error) {
 	return cache.Fetch(c.cache, cacheKey(service, "page", p), func() (*arcgis.FeatureSet, error) {
 		var fs *arcgis.FeatureSet
-		err := c.retry(ctx, func() error { var e error; fs, e = c.arc(service).Query(ctx, p); return e })
+		err := c.call(ctx, service, func(a *arcgis.Client) error { var e error; fs, e = a.Query(ctx, p); return e })
 		return fs, err
 	})
 }
