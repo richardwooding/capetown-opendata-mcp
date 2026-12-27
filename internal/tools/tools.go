@@ -389,8 +389,7 @@ func annotateErr(err error, service string, layerID int) error {
 	if err == nil {
 		return nil
 	}
-	var fe *cct.FailoverError
-	if errors.As(err, &fe) {
+	if fe, ok := errors.AsType[*cct.FailoverError](err); ok {
 		return fmt.Errorf("%s — both City servers failed for this split; run service_info to see which services are live", fe.Error())
 	}
 	s := err.Error()

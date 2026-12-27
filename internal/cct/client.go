@@ -381,8 +381,7 @@ func unavailable(err error) bool {
 	if transient(err) {
 		return true
 	}
-	var ne net.Error
-	if errors.As(err, &ne) {
+	if _, ok := errors.AsType[net.Error](err); ok {
 		return true
 	}
 	s := err.Error()
@@ -639,8 +638,7 @@ func (c *Client) OIDField(ctx context.Context, service string, layerID int) stri
 // cleanErrMsg collapses a raw upstream error (which may embed a large HTML body
 // on a hard 5xx) to a short, human-readable summary.
 func cleanErrMsg(err error) string {
-	var fe *FailoverError
-	if errors.As(err, &fe) {
+	if fe, ok := errors.AsType[*FailoverError](err); ok {
 		return fe.Error()
 	}
 	s := err.Error()
